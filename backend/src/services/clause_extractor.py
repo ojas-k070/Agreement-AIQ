@@ -9,7 +9,10 @@ This service:
 """
 from typing import List, Dict, Optional
 from enum import Enum
+import re
+import json
 from groq import Groq
+from openai import OpenAI
 from pydantic import BaseModel, Field
 
 from src.core.config import settings
@@ -114,15 +117,29 @@ class ClauseExtractor:
     """
 
     def __init__(self):
-        """Initialize clause extractor"""
+        """Initialize clause extractor with dual provider (Groq & OpenAI/Gemini) support"""
         import os
         groq_api_key = os.environ.get("GROQ_API_KEY") or settings.groq_api_key
-        if not groq_api_key:
-            logger.warning("GROQ_API_KEY environment variable is not configured. Extraction requests will fail.")
-            self.groq_client = None
-        else:
+        if groq_api_key:
             self.groq_client = Groq(api_key=groq_api_key)
-        self.model = settings.groq_model
+            self.groq_model = settings.groq_model
+        else:
+            self.groq_client = None
+            self.groq_model = None
+
+        openai_api_key = os.environ.get("OPENAI_API_KEY") or settings.openai_api_key
+        if openai_api_key:
+            self.openai_client = OpenAI(
+                api_key=openai_api_key,
+                base_url=settings.openai_api_base
+            )
+            self.openai_model = settings.openai_model
+        else:
+            self.openai_client = None
+            self.openai_model = None
+
+        if not self.groq_client and not self.openai_client:
+            logger.warning("No LLM API keys configured (Groq/OpenAI/Gemini). Regex fallback will be used.")
 
     def extract_clauses_from_chunks(
         self,
@@ -146,10 +163,15 @@ class ClauseExtractor:
         for i in range(0, len(chunks), batch_size):
             if i > 0:
                 import time
-                time.sleep(2)
+                time.sleep(1)
             batch = chunks[i:i + batch_size]
             batch_clauses = self._extract_from_batch(batch, document_context)
             all_clauses.extend(batch_clauses)
+
+        # If LLM extracted 0 clauses, fall back to rule-based regex extraction
+        if not all_clauses and chunks:
+            logger.info("LLM extraction returned 0 clauses. Triggering rule-based regex clause extraction fallback.")
+            all_clauses = self._extract_clauses_regex(chunks)
 
         return all_clauses
 
@@ -170,7 +192,6 @@ class ClauseExtractor:
                     f"Invalid clause_type '{clause.clause_type.value}' detected. "
                     f"Correcting to 'Other'. Clause text: {clause.extracted_text[:100]}..."
                 )
-                # Create a new clause with corrected type
                 corrected_clause = ExtractedClause(
                     clause_type=ClauseType.OTHER,
                     extracted_text=clause.extracted_text,
@@ -188,16 +209,58 @@ class ClauseExtractor:
 
         return corrected_clauses
 
+    def _extract_with_llm(
+        self,
+        system_prompt: str,
+        user_text: str
+    ) -> Optional[List[ExtractedClause]]:
+        """Try extraction via OpenAI/Gemini or Groq"""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Extract all clauses from the following document chunks:\n\n{user_text}"}
+        ]
+
+        # 1. Try OpenAI/Gemini first if available (most reliable endpoint)
+        if self.openai_client and self.openai_model:
+            try:
+                completion = self.openai_client.chat.completions.create(
+                    model=self.openai_model,
+                    response_format={"type": "json_object"},
+                    messages=messages,
+                    temperature=0.0,
+                )
+                response_text = completion.choices[0].message.content
+                parsed_data = json.loads(response_text)
+                result = ClauseExtractionResult.model_validate(parsed_data)
+                return self._validate_and_correct_clause_types(result.clauses)
+            except Exception as e:
+                logger.warning(f"OpenAI/Gemini clause extraction failed: {e}. Trying fallback...")
+
+        # 2. Try Groq if available
+        if self.groq_client and self.groq_model:
+            try:
+                completion = self.groq_client.chat.completions.create(
+                    model=self.groq_model,
+                    response_format={"type": "json_object"},
+                    messages=messages,
+                    temperature=0.0,
+                )
+                response_text = completion.choices[0].message.content
+                parsed_data = json.loads(response_text)
+                result = ClauseExtractionResult.model_validate(parsed_data)
+                return self._validate_and_correct_clause_types(result.clauses)
+            except Exception as e:
+                logger.warning(f"Groq clause extraction failed: {e}")
+
+        return None
+
     def _extract_from_batch(
         self,
         chunks: List[Dict],
         document_context: Optional[Dict] = None,
-        max_retries: int = 3
+        max_retries: int = 2
     ) -> List[ExtractedClause]:
-        """Extract clauses from a batch of chunks with retry logic using Groq API"""
-        if not self.groq_client:
-            raise ValueError("GROQ_API_KEY environment variable is not configured. Please set GROQ_API_KEY.")
-
+        """Extract clauses from a batch of chunks with retry & fallback logic"""
         # Prepare chunk text for LLM
         chunk_texts = []
         for chunk in chunks:
@@ -207,15 +270,11 @@ class ClauseExtractor:
 
         combined_text = "\n\n---\n\n".join(chunk_texts)
 
-        # Truncate if too long (keep last 150k chars to preserve context)
         max_chars = 150000
         if len(combined_text) > max_chars:
             combined_text = combined_text[-max_chars:]
 
-        # Build system prompt with few-shot examples
         system_prompt = self._build_extraction_prompt(document_context)
-
-        # Append schema requirements for JSON object mode
         json_schema_info = (
             "\n\nCRITICAL: Your response MUST be a valid JSON object matching the following structure:\n"
             "{\n"
@@ -237,95 +296,13 @@ class ClauseExtractor:
             "Do NOT wrap the JSON response in ```json markdown blocks. Respond with ONLY the raw JSON object."
         )
 
-        # Extract clauses using structured output with retry logic
-        for attempt in range(max_retries + 1):
-            try:
-                # Call Groq SDK completions
-                completion = self.groq_client.chat.completions.create(
-                    model=self.model,
-                    response_format={"type": "json_object"},
-                    messages=[
-                        {"role": "system", "content": system_prompt + json_schema_info},
-                        {"role": "user", "content": f"Extract all clauses from the following document chunks:\n\n{combined_text}"}
-                    ],
-                    temperature=0.0,
-                )
+        full_prompt = system_prompt + json_schema_info
+        extracted = self._extract_with_llm(full_prompt, combined_text)
+        if extracted is not None:
+            return extracted
 
-                response_text = completion.choices[0].message.content
-                import json
-                parsed_data = json.loads(response_text)
-
-                # Validate and construct ClauseExtractionResult model
-                result = ClauseExtractionResult.model_validate(parsed_data)
-
-                # Validate and correct clause types before returning
-                validated_clauses = self._validate_and_correct_clause_types(
-                    result.clauses)
-
-                if validated_clauses != result.clauses:
-                    logger.info(
-                        f"Corrected {len(result.clauses) - len(validated_clauses)} invalid clause types "
-                        f"in batch extraction"
-                    )
-
-                return validated_clauses
-
-            except Exception as e:
-                error_msg = str(e)
-                import json
-
-                # Check if it's a validation error
-                is_validation_error = (
-                    "clause_type" in error_msg.lower() or
-                    "validation" in error_msg.lower() or
-                    "json" in error_msg.lower() or
-                    isinstance(e, (json.JSONDecodeError, KeyError, ValueError))
-                )
-
-                if is_validation_error:
-                    logger.warning(
-                        f"Validation error on attempt {attempt + 1}/{max_retries + 1}: {error_msg[:200]}"
-                    )
-
-                    if attempt < max_retries:
-                        # Add correction instruction to prompt for retry
-                        correction_note = (
-                            "\n\nCRITICAL REMINDER: You MUST use ONLY the clause types listed above. "
-                            "If a clause doesn't match any specific type, you MUST use 'Other'. "
-                            "Never invent new clause type names. Any clause that doesn't fit the listed "
-                            "categories MUST be classified as 'Other'."
-                        )
-                        system_prompt = self._build_extraction_prompt(
-                            document_context) + correction_note
-                        continue
-                    else:
-                        # Last attempt failed, try to extract without strict validation
-                        logger.error(
-                            f"All retry attempts failed. Attempting fallback extraction without strict validation."
-                        )
-                        return self._fallback_extraction(combined_text, system_prompt)
-                
-                # Check for rate limit or transient errors
-                elif "429" in error_msg or "rate limit" in error_msg.lower() or "quota" in error_msg.lower() or "50" in error_msg:
-                    logger.warning(
-                        f"Transient error or rate limit on attempt {attempt + 1}/{max_retries + 1}: {error_msg[:200]}"
-                    )
-                    if attempt < max_retries:
-                        sleep_time = (attempt + 1) * 8
-                        logger.info(f"Sleeping for {sleep_time} seconds before retrying...")
-                        import time
-                        time.sleep(sleep_time)
-                        continue
-                    else:
-                        logger.error("Max retries exceeded for rate limit / transient errors.")
-                        return []
-                else:
-                    # Non-validation, non-transient error, log and return empty
-                    logger.error(
-                        f"Error extracting clauses: {e}", exc_info=True)
-                    return []
-
-        return []
+        # Fallback to loose extraction if strict schema failed
+        return self._fallback_extraction(combined_text, system_prompt)
 
     def _fallback_extraction(
         self,
@@ -357,15 +334,38 @@ class ClauseExtractor:
                 "}"
             )
             
-            completion = self.groq_client.chat.completions.create(
-                model=self.model,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt + json_schema_info},
-                    {"role": "user", "content": f"Extract all clauses from the following document chunks:\n\n{combined_text}"}
-                ],
-                temperature=0.0,
-            )
+            response_text = None
+            messages = [
+                {"role": "system", "content": system_prompt + json_schema_info},
+                {"role": "user", "content": f"Extract all clauses from the following document chunks:\n\n{combined_text}"}
+            ]
+
+            if self.openai_client and self.openai_model:
+                try:
+                    completion = self.openai_client.chat.completions.create(
+                        model=self.openai_model,
+                        response_format={"type": "json_object"},
+                        messages=messages,
+                        temperature=0.0,
+                    )
+                    response_text = completion.choices[0].message.content
+                except Exception as e:
+                    logger.warning(f"OpenAI fallback extraction failed: {e}")
+
+            if not response_text and self.groq_client and self.groq_model:
+                try:
+                    completion = self.groq_client.chat.completions.create(
+                        model=self.groq_model,
+                        response_format={"type": "json_object"},
+                        messages=messages,
+                        temperature=0.0,
+                    )
+                    response_text = completion.choices[0].message.content
+                except Exception as e:
+                    logger.warning(f"Groq fallback extraction failed: {e}")
+
+            if not response_text:
+                return []
             
             response_text = completion.choices[0].message.content
             import json
@@ -574,3 +574,64 @@ Now extract clauses from the provided text, following these guidelines precisely
         }
 
         return self.extract_clauses_from_chunks(chunks, document_context)
+
+    def _extract_clauses_regex(self, chunks: List[Dict]) -> List[ExtractedClause]:
+        """
+        Rule-based clause extraction fallback using regex pattern matching.
+        Used when LLMs are unavailable or return 0 clauses.
+        """
+        extracted = []
+        patterns = [
+            (ClauseType.TERMINATION, r'(?i)(terminate|termination|cancel|cancellation|notice period)', 'unfavorable_termination', 30.0, "Contains termination terms or notice requirements."),
+            (ClauseType.LIABILITY, r'(?i)(limitation of liability|liable|liability|consequential damages|indirect damages|damage cap)', 'high_liability', 55.0, "Specifies liability limitations, exclusions, or caps."),
+            (ClauseType.INDEMNIFICATION, r'(?i)(indemnify|indemnification|hold harmless|defend)', 'weak_indemnification', 45.0, "Indemnification obligations and hold harmless terms."),
+            (ClauseType.CONFIDENTIALITY, r'(?i)(confidential|confidentiality|non-disclosure|proprietary information)', None, 15.0, "Confidentiality and non-disclosure obligations."),
+            (ClauseType.PAYMENT, r'(?i)(payment|invoic|fee|interest|late payment|compensation|billing)', 'unfair_payment_terms', 25.0, "Payment schedules, terms, or penalty conditions."),
+            (ClauseType.INTELLECTUAL_PROPERTY, r'(?i)(intellectual property|patent|copyright|trademark|ownership of work|deliverables)', 'ip_risk', 35.0, "Intellectual property rights and ownership assignment."),
+            (ClauseType.GOVERNING_LAW, r'(?i)(governing law|jurisdiction|venue|laws of)', None, 10.0, "Governing law and legal jurisdiction specification."),
+            (ClauseType.DISPUTE_RESOLUTION, r'(?i)(dispute|arbitration|mediation|court)', None, 20.0, "Dispute resolution mechanisms and arbitration procedures."),
+            (ClauseType.WARRANTIES, r'(?i)(warrant|warranty|represent and warrant|guarantee)', None, 20.0, "Warranties and representations provided by parties."),
+            (ClauseType.FORCE_MAJEURE, r'(?i)(force majeure|act of god|unforeseen circumstances)', None, 15.0, "Force majeure and excusable delay provisions."),
+            (ClauseType.NON_COMPETE, r'(?i)(non-compete|non-solicit|exclusivity)', 'one_sided_terms', 50.0, "Non-compete, non-solicitation, or exclusivity restrictions."),
+        ]
+
+        seen_texts = set()
+
+        for chunk in chunks:
+            text = chunk.get("text", "").strip()
+            page_no = chunk.get("page_number", 1)
+            section = chunk.get("section_name", "Unknown")
+
+            if len(text) < 20:
+                continue
+
+            # Split chunk into paragraph/sentence blocks
+            blocks = [b.strip() for b in re.split(r'\n{2,}|\.\s{2,}', text) if len(b.strip()) >= 20]
+            if not blocks:
+                blocks = [text]
+
+            for block in blocks:
+                # Check for clause type matches
+                for ctype, pattern, flag, risk_score, default_reasoning in patterns:
+                    if re.search(pattern, block):
+                        text_key = block.lower()[:80]
+                        if text_key in seen_texts:
+                            continue
+                        seen_texts.add(text_key)
+
+                        risk_flags = [flag] if flag else []
+                        extracted.append(ExtractedClause(
+                            clause_type=ctype,
+                            extracted_text=block,
+                            page_number=page_no,
+                            section_name=section,
+                            confidence_score=0.85,
+                            risk_score=risk_score,
+                            risk_flags=risk_flags,
+                            risk_reasoning=default_reasoning,
+                            clause_subtype=None
+                        ))
+                        break  # Match one primary clause per block
+
+        return extracted
+

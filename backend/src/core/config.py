@@ -13,12 +13,12 @@ class Settings(BaseSettings):
     # OpenAI
     openai_api_key: Optional[str] = None
     openai_api_base: Optional[str] = None
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gemini-2.5-flash"
     embedding_model: str = "text-embedding-3-small"
 
     # Groq
     groq_api_key: Optional[str] = None
-    groq_model: str = "llama-3.1-8b-instant"
+    groq_model: str = "llama-3.3-70b-versatile"
 
     # File Upload
     upload_dir: str = "./uploads"
