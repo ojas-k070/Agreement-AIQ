@@ -62,3 +62,5 @@ Thumbs.db
 README.md
 RUNNING.md
 DEPLOYMENT.md
+!.env.example
+!**/.env.example

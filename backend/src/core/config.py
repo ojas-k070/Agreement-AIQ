@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_file: Optional[str] = None
 
-    # CORS - Set CORS_ORIGINS env var (comma-separated, e.g., "https://iq-contract.vercel.app,http://localhost:3000")
+    # CORS - Set CORS_ORIGINS env var (comma-separated, e.g., "https://your-app.vercel.app,http://localhost:3000")
     cors_origins: str = "http://localhost:3000"
 
     # Authentication
