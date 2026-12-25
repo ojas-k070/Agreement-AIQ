@@ -10,8 +10,18 @@ from src.core.config import settings
 engine = create_engine(
     settings.database_url,
     pool_pre_ping=True,
-    pool_size=10,
-    max_overflow=20,
+    pool_size=5,
+    max_overflow=10,
+    # Neon suspends idle connections; recycle before that so requests
+    # don't pay for a dead connection or a fresh TLS handshake.
+    pool_recycle=240,
+    connect_args={
+        "connect_timeout": 20,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    },
 )
 
 # Create session factory

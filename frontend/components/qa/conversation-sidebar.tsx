@@ -7,7 +7,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "sonner";
 import { Plus, MessageSquare, Trash2, Loader2, ChevronLeft, ChevronRight, Download } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, parseTimestamp } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
 import { ConversationTitleEditor } from "./conversation-title-editor";
 
@@ -42,7 +42,7 @@ export function ConversationSidebar({
       // Filter out conversations without IDs (uncreated) and limit to 5 most recent
       const validConversations = data
         .filter((conv) => conv.id && conv.id.trim() !== "") // Filter uncreated conversations
-        .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()) // Sort by most recent
+        .sort((a, b) => parseTimestamp(b.updated_at).getTime() - parseTimestamp(a.updated_at).getTime()) // Sort by most recent
         .slice(0, 5); // Limit to 5
       setConversations(validConversations);
     } catch (error: any) {
@@ -192,7 +192,7 @@ export function ConversationSidebar({
                           : "text-muted-foreground"
                       )}
                     >
-                      {formatDistanceToNow(new Date(conversation.updated_at), {
+                      {formatDistanceToNow(parseTimestamp(conversation.updated_at), {
                         addSuffix: true,
                       })}
                     </p>

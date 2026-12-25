@@ -19,6 +19,7 @@ import {
   Search
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
+import { parseTimestamp } from "@/lib/utils";
 import { useRouter } from "next/navigation";
 import {
   DropdownMenu,
@@ -47,10 +48,6 @@ interface WorkspaceListProps {
 interface WorkspaceWithStats extends Workspace {
   documentCount?: number;
   conversationCount?: number;
-}
-function parseWorkspaceTimestamp(timestamp: string): Date {
-  const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp);
-  return new Date(hasTimezone ? timestamp : `${timestamp}Z`);
 }
 
 export function WorkspaceList({ onWorkspaceSelect }: WorkspaceListProps) {
@@ -371,7 +368,7 @@ export function WorkspaceList({ onWorkspaceSelect }: WorkspaceListProps) {
                   <div className="flex items-center gap-2 text-xs text-muted-foreground pt-2 border-t">
                     <Calendar className="h-3 w-3" />
                     <span>
-                      Created {formatDistanceToNow(parseWorkspaceTimestamp(workspace.created_at), { addSuffix: true })}
+                      Created {formatDistanceToNow(parseTimestamp(workspace.created_at), { addSuffix: true })}
                     </span>
                   </div>
                 </div>

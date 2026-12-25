@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { Send, Loader2, FileText, ExternalLink, Download } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, parseTimestamp } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
 import ReactMarkdown from "react-markdown";
 
@@ -371,7 +371,7 @@ export function ChatInterface({
                   )}
                   
                   <p className="text-xs opacity-60 mt-2">
-                    {formatDistanceToNow(new Date(message.createdAt), {
+                    {formatDistanceToNow(parseTimestamp(message.createdAt), {
                       addSuffix: true,
                     })}
                   </p>
